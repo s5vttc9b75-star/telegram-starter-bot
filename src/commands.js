@@ -1,451 +1,507 @@
 
 const spamTracker = new Map();
+const spamWarningTracker = new Map();
 const warningTracker = new Map();
-const lockedChats = new Map();
 const groupStats = new Map();
 
-const SPAM_WINDOW = 8000;
 const SPAM_LIMIT = 5;
+const SPAM_WINDOW = 8000;
 const WARNING_COOLDOWN = 10000;
+const MUTE_DURATION = 600;
 
-const PERMISSIONS = [
-  "can_send_messages",
-  "can_send_audios",
-  "can_send_documents",
-  "can_send_photos",
-  "can_send_videos",
-  "can_send_video_notes",
-  "can_send_voice_notes",
-  "can_send_polls",
-  "can_send_other_messages",
-  "can_add_web_page_previews"
-];
-
-function isGroup(ctx) {
-  return ["group", "supergroup"].includes(ctx.chat?.type);
-}
-
-function getTarget(ctx) {
-  return ctx.message?.reply_to_message?.from;
-}
-
-function getKey(chatId, userId) {
-  return `${chatId}:${userId}`;
-}
-
-function getPermissions(value = true) {
-  return Object.fromEntries(PERMISSIONS.map(key => [key, value]));
-}
-
+// Vérifie si un utilisateur est administrateur
 async function isAdmin(ctx, userId = ctx.from?.id) {
-  if (!ctx.chat || !userId || !isGroup(ctx)) return false;
+  if (!ctx.chat || !userId) return false;
 
   try {
-    const member = await ctx.api.getChatMember(ctx.chat.id, userId);
+    const member = await ctx.api.getChatMember(
+      ctx.chat.id,
+      userId
+    );
+
     return ["creator", "administrator"].includes(member.status);
   } catch {
     return false;
   }
 }
 
-async function checkModerator(ctx) {
-  if (!isGroup(ctx)) {
-    await ctx.reply("❌ Cette commande fonctionne uniquement dans un groupe.");
-    return false;
-  }
+// Vérifie que la personne répond à un utilisateur
+function getTarget(ctx) {
+  return ctx.message?.reply_to_message?.from || null;
+}
 
-  if (!(await isAdmin(ctx))) {
-    await ctx.reply("❌ Réservé aux administrateurs.");
+// Vérifie les droits de l'administrateur qui utilise la commande
+async function requireAdmin(ctx) {
+  if (!ctx.chat || !ctx.from) return false;
+
+  const admin = await isAdmin(ctx);
+
+  if (!admin) {
+    await ctx.reply("❌ Tu dois être administrateur pour utiliser cette commande.");
     return false;
   }
 
   return true;
 }
 
-async function checkTarget(ctx, target) {
+// Vérifie la cible d'une sanction
+async function checkTarget(ctx) {
+  const target = getTarget(ctx);
+
   if (!target) {
-    await ctx.reply("❌ Réponds au message du membre concerné.");
-    return false;
+    await ctx.reply("❌ Réponds au message de la personne concernée.");
+    return null;
   }
 
-  if (target.is_bot || target.id === ctx.from.id) {
-    await ctx.reply("❌ Action impossible sur ce membre.");
-    return false;
+  if (target.is_bot) {
+    await ctx.reply("❌ Impossible de sanctionner un bot.");
+    return null;
   }
 
-  if (await isAdmin(ctx, target.id)) {
-    await ctx.reply("❌ Impossible de sanctionner un administrateur.");
-    return false;
+  if (target.id === ctx.from.id) {
+    await ctx.reply("❌ Tu ne peux pas te sanctionner toi-même.");
+    return null;
   }
 
-  return true;
+  try {
+    const member = await ctx.api.getChatMember(
+      ctx.chat.id,
+      target.id
+    );
+
+    if (["creator", "administrator"].includes(member.status)) {
+      await ctx.reply("❌ Tu ne peux pas sanctionner un administrateur.");
+      return null;
+    }
+  } catch {
+    await ctx.reply("❌ Impossible de vérifier les droits de cette personne.");
+    return null;
+  }
+
+  return target;
 }
 
-function updateStats(chatId, field) {
-  const stats = groupStats.get(chatId) || {
-    messages: 0,
-    deleted: 0,
-    warnings: 0,
-    bans: 0,
-    mutes: 0,
-    kicks: 0
-  };
-
-  stats[field]++;
-  groupStats.set(chatId, stats);
-}
-
+// Nettoyage des anciennes données anti-spam
 function cleanOldData() {
   const now = Date.now();
 
-  for (const [key, times] of spamTracker) {
-    const recent = times.filter(time => now - time < SPAM_WINDOW);
+  for (const [key, timestamps] of spamTracker) {
+    const recent = timestamps.filter(
+      time => now - time < SPAM_WINDOW
+    );
 
-    if (recent.length) spamTracker.set(key, recent);
-    else spamTracker.delete(key);
+    if (recent.length === 0) {
+      spamTracker.delete(key);
+    } else {
+      spamTracker.set(key, recent);
+    }
   }
 
-  for (const [key, time] of warningTracker) {
-    if (now - time > 60000) warningTracker.delete(key);
+  for (const [key, time] of spamWarningTracker) {
+    if (now - time > 60000) {
+      spamWarningTracker.delete(key);
+    }
   }
 }
 
-// BIENVENUE
+// Permissions nécessaires pour bloquer un utilisateur
+const mutedPermissions = {
+  can_send_messages: false,
+  can_send_audios: false,
+  can_send_documents: false,
+  can_send_photos: false,
+  can_send_videos: false,
+  can_send_video_notes: false,
+  can_send_voice_notes: false,
+  can_send_polls: false,
+  can_send_other_messages: false,
+  can_add_web_page_previews: false
+};
+
+// Enregistrement des commandes
 export function registerCommands(bot) {
 
-  bot.on("message:new_chat_members", async (ctx) => {
+  // ANTI-SPAM
+  // Ce middleware doit être enregistré avant les commandes.
+  bot.use(async (ctx, next) => {
+    const message = ctx.message;
+
+    if (!message || !ctx.chat) {
+      return next();
+    }
+
+    if (!["group", "supergroup"].includes(ctx.chat.type)) {
+      return next();
+    }
+
+    const stats = groupStats.get(ctx.chat.id) || {
+      messages: 0
+    };
+
+    stats.messages++;
+    groupStats.set(ctx.chat.id, stats);
+
+    cleanOldData();
+
+    const content = message.text || message.caption || "";
+
+    // Ne pas compter les commandes comme du spam
+    const entities = [
+      ...(message.entities || []),
+      ...(message.caption_entities || [])
+    ];
+
+    const isCommand = entities.some(
+      entity =>
+        entity.type === "bot_command" &&
+        entity.offset === 0
+    );
+
+    if (isCommand) {
+      return next();
+    }
+
+    if (!message.from || message.from.is_bot) {
+      return next();
+    }
+
+    // Si le bot ne peut pas vérifier les droits,
+    // il ne sanctionne personne.
+    let adminStatus;
+
+    try {
+      const member = await ctx.api.getChatMember(
+        ctx.chat.id,
+        message.from.id
+      );
+
+      adminStatus = ["creator", "administrator"].includes(
+        member.status
+      );
+    } catch {
+      return next();
+    }
+
+    if (adminStatus) {
+      return next();
+    }
+
+    const key = `${ctx.chat.id}:${message.from.id}`;
+    const now = Date.now();
+
+    const timestamps = spamTracker.get(key) || [];
+
+    const recentMessages = timestamps.filter(
+      time => now - time < SPAM_WINDOW
+    );
+
+    recentMessages.push(now);
+    spamTracker.set(key, recentMessages);
+
+    if (recentMessages.length > SPAM_LIMIT) {
+      try {
+        await ctx.api.deleteMessage(
+          ctx.chat.id,
+          message.message_id
+        );
+      } catch {
+        // Le bot peut ne pas avoir le droit de supprimer.
+      }
+
+      const lastWarning =
+        spamWarningTracker.get(key) || 0;
+
+      if (now - lastWarning > WARNING_COOLDOWN) {
+        try {
+          await ctx.reply(
+            `⚠️ ${message.from.first_name}, arrête le spam !`
+          );
+
+          spamWarningTracker.set(key, now);
+        } catch {
+          // Ignore les erreurs d'envoi.
+        }
+      }
+
+      return;
+    }
+
+    await next();
+  });
+
+  // MESSAGE DE BIENVENUE
+  bot.on("message:new_chat_members", async ctx => {
     for (const member of ctx.message.new_chat_members) {
       if (member.is_bot) continue;
 
       await ctx.reply(
-        `Bienvenue ${member.first_name} ! 👋\n` +
-        "Tu es sur un groupe protégé par BKL_SECURITY."
+        `👋 Bienvenue ${member.first_name} !\n\n` +
+        `Bienvenue dans le groupe BKL_SECURITY.\n` +
+        `Pense à lire les règles du groupe.`
       );
     }
   });
 
   // START
-  bot.command("start", async (ctx) => {
+  bot.command("start", async ctx => {
     await ctx.reply(
-      "🛡️ BKL_SECURITY est en ligne !\n\n" +
-      "Utilise /help pour découvrir les commandes."
+      "🛡️ Bienvenue sur BKL_SECURITY !\n\n" +
+      "Je suis un bot de sécurité et de modération Telegram.\n" +
+      "Utilise /help pour voir mes commandes."
     );
   });
 
   // HELP
-  bot.command("help", async (ctx) => {
+  bot.command("help", async ctx => {
     await ctx.reply(
       "🛡️ BKL_SECURITY — COMMANDES\n\n" +
-      "MEMBRES :\n" +
-      "/start - Démarrer le bot\n" +
-      "/help - Afficher l'aide\n" +
-      "/rules - Voir le règlement\n" +
-      "/id - Voir les identifiants\n\n" +
-      "MODÉRATION :\n" +
-      "/ban - Bannir un membre\n" +
-      "/unban ID - Débannir par ID\n" +
-      "/kick - Expulser un membre\n" +
-      "/mute - Muet 10 minutes\n" +
-      "/unmute - Rendre la parole\n" +
-      "/warn - Avertir un membre\n" +
-      "/warnings - Voir les avertissements\n" +
-      "/clear N - Supprimer N messages\n\n" +
-      "SÉCURITÉ :\n" +
-      "/lock - Verrouiller le groupe\n" +
-      "/unlock - Déverrouiller le groupe\n" +
-      "/stats - Statistiques\n\n" +
-      "🛡️ Anti-spam automatique activé."
+      "📌 COMMANDES GÉNÉRALES\n" +
+      "/start — Démarrer le bot\n" +
+      "/help — Afficher les commandes\n" +
+      "/rules — Voir les règles\n" +
+      "/id — Afficher ton identifiant\n\n" +
+      "🔨 MODÉRATION (administrateurs)\n" +
+      "/warn — Avertir un membre\n" +
+      "/warnings — Voir ses avertissements\n" +
+      "/ban — Bannir un membre\n" +
+      "/kick — Expulser un membre\n" +
+      "/mute — Rendre muet un membre\n" +
+      "/unmute — Rendre la parole à un membre\n" +
+      "/unban ID — Débannir avec son identifiant\n\n" +
+      "📊 STATISTIQUES\n" +
+      "/stats — Statistiques du groupe"
     );
   });
 
   // RULES
-  bot.command("rules", async (ctx) => {
+  bot.command("rules", async ctx => {
     await ctx.reply(
-      "📜 RÈGLEMENT DU GROUPE\n\n" +
+      "📜 RÈGLES DU GROUPE\n\n" +
       "1. Respecter les autres membres.\n" +
       "2. Pas de spam.\n" +
-      "3. Pas de publicité non autorisée.\n" +
-      "4. Pas d'insultes ni de harcèlement.\n" +
-      "5. Respecter les administrateurs.\n\n" +
-      "Merci de respecter ces règles !"
+      "3. Pas d'insultes ni de harcèlement.\n" +
+      "4. Pas de publicité non autorisée.\n" +
+      "5. Respecter les administrateurs."
     );
   });
 
   // ID
-  bot.command("id", async (ctx) => {
+  bot.command("id", async ctx => {
     await ctx.reply(
-      `Chat ID : ${ctx.chat.id}\n` +
-      `Ton ID : ${ctx.from.id}`
+      `🆔 Ton identifiant : ${ctx.from.id}\n` +
+      `🆔 Identifiant du groupe : ${ctx.chat.id}`
+    );
+  });
+
+  // WARN
+  bot.command("warn", async ctx => {
+    if (!await requireAdmin(ctx)) return;
+
+    const target = await checkTarget(ctx);
+    if (!target) return;
+
+    const key = `${ctx.chat.id}:${target.id}`;
+    const warnings = warningTracker.get(key) || [];
+
+    warnings.push({
+      by: ctx.from.id,
+      date: Date.now()
+    });
+
+    warningTracker.set(key, warnings);
+
+    await ctx.reply(
+      `⚠️ ${target.first_name} a reçu un avertissement.\n` +
+      `Total : ${warnings.length}/3`
+    );
+
+    if (warnings.length >= 3) {
+      await ctx.reply(
+        `🚨 ${target.first_name} a atteint 3 avertissements.`
+      );
+    }
+  });
+
+  // WARNINGS
+  bot.command("warnings", async ctx => {
+    if (!await requireAdmin(ctx)) return;
+
+    const target = getTarget(ctx);
+
+    if (!target) {
+      await ctx.reply("❌ Réponds au message d'un membre.");
+      return;
+    }
+
+    const key = `${ctx.chat.id}:${target.id}`;
+    const warnings = warningTracker.get(key) || [];
+
+    await ctx.reply(
+      `📋 Avertissements de ${target.first_name} : ${warnings.length}`
     );
   });
 
   // BAN
-  bot.command("ban", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
+  bot.command("ban", async ctx => {
+    if (!await requireAdmin(ctx)) return;
 
-    const target = getTarget(ctx);
-    if (!(await checkTarget(ctx, target))) return;
-
-    try {
-      await ctx.api.banChatMember(ctx.chat.id, target.id);
-      updateStats(ctx.chat.id, "bans");
-      await ctx.reply(`🔨 ${target.first_name} a été banni.`);
-    } catch (error) {
-      console.error("[ban]", error);
-      await ctx.reply("❌ Impossible de bannir ce membre.");
-    }
-  });
-
-  // UNBAN
-  bot.command("unban", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
-
-    const userId = Number(ctx.match?.trim());
-
-    if (!Number.isSafeInteger(userId) || userId <= 0) {
-      return ctx.reply("Utilisation : /unban ID");
-    }
+    const target = await checkTarget(ctx);
+    if (!target) return;
 
     try {
-      await ctx.api.unbanChatMember(ctx.chat.id, userId);
-      await ctx.reply(`🔓 Le bannissement de ${userId} a été levé.`);
-    } catch (error) {
-      console.error("[unban]", error);
-      await ctx.reply("❌ Impossible de débannir ce membre.");
+      await ctx.api.banChatMember(
+        ctx.chat.id,
+        target.id
+      );
+
+      await ctx.reply(
+        `🔨 ${target.first_name} a été banni du groupe.`
+      );
+    } catch {
+      await ctx.reply(
+        "❌ Impossible de bannir ce membre. Vérifie les droits du bot."
+      );
     }
   });
 
   // KICK
-  bot.command("kick", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
+  bot.command("kick", async ctx => {
+    if (!await requireAdmin(ctx)) return;
 
-    const target = getTarget(ctx);
-    if (!(await checkTarget(ctx, target))) return;
+    const target = await checkTarget(ctx);
+    if (!target) return;
 
     try {
-      await ctx.api.banChatMember(ctx.chat.id, target.id);
-      await ctx.api.unbanChatMember(ctx.chat.id, target.id);
-      updateStats(ctx.chat.id, "kicks");
-      await ctx.reply(`👢 ${target.first_name} a été expulsé.`);
-    } catch (error) {
-      console.error("[kick]", error);
-      await ctx.reply("❌ Impossible d'expulser ce membre.");
+      await ctx.api.banChatMember(
+        ctx.chat.id,
+        target.id
+      );
+
+      await ctx.api.unbanChatMember(
+        ctx.chat.id,
+        target.id
+      );
+
+      await ctx.reply(
+        `👢 ${target.first_name} a été expulsé du groupe.`
+      );
+    } catch {
+      await ctx.reply(
+        "❌ Impossible d'expulser ce membre. Vérifie les droits du bot."
+      );
     }
   });
 
   // MUTE
-  bot.command("mute", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
+  bot.command("mute", async ctx => {
+    if (!await requireAdmin(ctx)) return;
 
-    const target = getTarget(ctx);
-    if (!(await checkTarget(ctx, target))) return;
+    const target = await checkTarget(ctx);
+    if (!target) return;
 
     try {
-      await ctx.api.restrictChatMember(ctx.chat.id, target.id, {
-        permissions: getPermissions(false),
-        until_date: Math.floor(Date.now() / 1000) + 600
-      });
+      await ctx.api.restrictChatMember(
+        ctx.chat.id,
+        target.id,
+        {
+          permissions: mutedPermissions,
+          use_independent_chat_permissions: true,
+          until_date: Math.floor(Date.now() / 1000) + MUTE_DURATION
+        }
+      );
 
-      updateStats(ctx.chat.id, "mutes");
-      await ctx.reply(`🔇 ${target.first_name} est muet pendant 10 minutes.`);
-    } catch (error) {
-      console.error("[mute]", error);
-      await ctx.reply("❌ Impossible de rendre ce membre muet.");
+      await ctx.reply(
+        `🔇 ${target.first_name} a été rendu muet pendant 10 minutes.`
+      );
+    } catch {
+      await ctx.reply(
+        "❌ Impossible de rendre ce membre muet. Vérifie les droits du bot."
+      );
     }
   });
 
   // UNMUTE
-  bot.command("unmute", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
+  bot.command("unmute", async ctx => {
+    if (!await requireAdmin(ctx)) return;
 
-    const target = getTarget(ctx);
-    if (!target) {
-      return ctx.reply("Réponds au message du membre à démuter.");
-    }
-
-    if (target.is_bot) {
-      return ctx.reply("❌ Action impossible sur ce membre.");
-    }
+    const target = await checkTarget(ctx);
+    if (!target) return;
 
     try {
       const chat = await ctx.api.getChat(ctx.chat.id);
 
-      await ctx.api.restrictChatMember(ctx.chat.id, target.id, {
-        permissions: chat.permissions ?? getPermissions(true)
-      });
-
-      await ctx.reply(`🔊 ${target.first_name} peut de nouveau parler.`);
-    } catch (error) {
-      console.error("[unmute]", error);
-      await ctx.reply("❌ Impossible de démuter ce membre.");
-    }
-  });
-
-  // WARN
-  bot.command("warn", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
-
-    const target = getTarget(ctx);
-    if (!(await checkTarget(ctx, target))) return;
-
-    const key = getKey(ctx.chat.id, target.id);
-    const warnings = (warningTracker.get(key) || 0) + 1;
-
-    warningTracker.set(key, warnings);
-    updateStats(ctx.chat.id, "warnings");
-
-    await ctx.reply(
-      `⚠️ ${target.first_name} a reçu un avertissement.\n` +
-      `Total : ${warnings}`
-    );
-  });
-
-  // WARNINGS
-  bot.command("warnings", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
-
-    const target = getTarget(ctx) || ctx.from;
-    const warnings = warningTracker.get(getKey(ctx.chat.id, target.id)) || 0;
-
-    await ctx.reply(
-      `📋 Avertissements de ${target.first_name} : ${warnings}`
-    );
-  });
-
-  // LOCK
-  bot.command("lock", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
-
-    try {
-      const chat = await ctx.api.getChat(ctx.chat.id);
-
-      if (!lockedChats.has(ctx.chat.id)) {
-        lockedChats.set(
-          ctx.chat.id,
-          chat.permissions ?? getPermissions(true)
+      if (!chat.permissions) {
+        await ctx.reply(
+          "❌ Impossible de récupérer les permissions par défaut du groupe."
         );
+        return;
       }
 
-      await ctx.api.setChatPermissions(
+      await ctx.api.restrictChatMember(
         ctx.chat.id,
-        getPermissions(false)
+        target.id,
+        {
+          permissions: chat.permissions,
+          use_independent_chat_permissions: true
+        }
       );
 
-      await ctx.reply("🔒 Groupe verrouillé. Les membres ne peuvent plus envoyer de messages.");
-    } catch (error) {
-      console.error("[lock]", error);
-      await ctx.reply("❌ Impossible de verrouiller le groupe.");
+      await ctx.reply(
+        `🔊 ${target.first_name} peut de nouveau parler.`
+      );
+    } catch {
+      await ctx.reply(
+        "❌ Impossible de rétablir les permissions de ce membre."
+      );
     }
   });
 
-  // UNLOCK
-  bot.command("unlock", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
+  // UNBAN
+  bot.command("unban", async ctx => {
+    if (!await requireAdmin(ctx)) return;
+
+    const userId = Number(ctx.match?.trim());
+
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      await ctx.reply(
+        "❌ Utilisation : /unban ID\nExemple : /unban 123456789"
+      );
+      return;
+    }
 
     try {
-      const permissions = lockedChats.get(ctx.chat.id) || getPermissions(true);
+      await ctx.api.unbanChatMember(
+        ctx.chat.id,
+        userId
+      );
 
-      await ctx.api.setChatPermissions(ctx.chat.id, permissions);
-      lockedChats.delete(ctx.chat.id);
-
-      await ctx.reply("🔓 Groupe déverrouillé.");
-    } catch (error) {
-      console.error("[unlock]", error);
-      await ctx.reply("❌ Impossible de déverrouiller le groupe.");
+      await ctx.reply(
+        `✅ L'utilisateur ${userId} a été débanni.`
+      );
+    } catch {
+      await ctx.reply(
+        "❌ Impossible de débannir cet utilisateur."
+      );
     }
-  });
-
-  // CLEAR
-  bot.command("clear", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
-
-    const count = Number(ctx.match?.trim());
-
-    if (!Number.isInteger(count) || count < 1 || count > 100) {
-      return ctx.reply("Utilisation : /clear 10 (maximum 100 messages).");
-    }
-
-    let deleted = 0;
-
-    for (let i = 0; i < count; i++) {
-      try {
-        await ctx.api.deleteMessage(ctx.chat.id, ctx.message.message_id - i);
-        deleted++;
-      } catch {
-        // Message absent, trop ancien ou non supprimable.
-      }
-    }
-
-    await ctx.reply(`🧹 ${deleted} message(s) supprimé(s).`);
   });
 
   // STATS
-  bot.command("stats", async (ctx) => {
-    if (!(await checkModerator(ctx))) return;
+  bot.command("stats", async ctx => {
+    if (!await requireAdmin(ctx)) return;
 
     const stats = groupStats.get(ctx.chat.id) || {
-      messages: 0,
-      deleted: 0,
-      warnings: 0,
-      bans: 0,
-      mutes: 0,
-      kicks: 0
+      messages: 0
     };
 
     await ctx.reply(
-      "📊 BKL_SECURITY — STATISTIQUES\n\n" +
-      `💬 Messages surveillés : ${stats.messages}\n` +
-      `🗑️ Messages supprimés : ${stats.deleted}\n` +
-      `⚠️ Avertissements : ${stats.warnings}\n` +
-      `🔨 Bannissements : ${stats.bans}\n` +
-      `🔇 Mutes : ${stats.mutes}\n` +
-      `👢 Expulsions : ${stats.kicks}`
+      "📊 STATISTIQUES BKL_SECURITY\n\n" +
+      `💬 Messages reçus depuis le démarrage : ${stats.messages}\n` +
+      `⚠️ Utilisateurs avec avertissements : ${
+        [...warningTracker.keys()].filter(
+          key => key.startsWith(`${ctx.chat.id}:`)
+        ).length
+      }`
     );
   });
-
-  // ANTI-SPAM : TOUS LES MESSAGES
-  bot.on("message", async (ctx) => {
-    if (!isGroup(ctx)) return;
-    if (!ctx.from || ctx.from.is_bot) return;
-
-    const message = ctx.message;
-    const content = message.text || message.caption || "";
-
-    if (content.startsWith("/")) return;
-
-    updateStats(ctx.chat.id, "messages");
-
-    if (await isAdmin(ctx)) return;
-
-    const key = getKey(ctx.chat.id, ctx.from.id);
-    const now = Date.now();
-
-    const previous = spamTracker.get(key) || [];
-    const recent = previous.filter(time => now - time < SPAM_WINDOW);
-
-    recent.push(now);
-    spamTracker.set(key, recent);
-
-    if (recent.length > SPAM_LIMIT) {
-      try {
-        await ctx.deleteMessage();
-        updateStats(ctx.chat.id, "deleted");
-
-        const lastWarning = warningTracker.get(`spam:${key}`) || 0;
-
-        if (now - lastWarning > WARNING_COOLDOWN) {
-          await ctx.api.sendMessage(
-            ctx.chat.id,
-            `⚠️ ${ctx.from.first_name}, ralentis ! Le spam est interdit.`
-          );
-
-          warningTracker.set(`spam:${key}`, now);
-        }
-      } catch (error) {
-        console.error("[anti-spam]", error);
-      }
-    }
-
-    cleanOldData();
-  });
 }
+

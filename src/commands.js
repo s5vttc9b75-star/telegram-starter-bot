@@ -503,5 +503,18 @@ export function registerCommands(bot) {
       }`
     );
   });
+
+  // ANNONCES
+  bot.command("annonce", async (ctx) => {
+    if (!(await requireAdmin(ctx))) return;
+
+    const message = ctx.match?.trim();
+
+    if (!message) {
+      return ctx.reply("Utilisation : /annonce Votre message");
+    }
+
+    await ctx.reply(`📢 ANNONCE\n\n${message}`);
+  });
 }
 
